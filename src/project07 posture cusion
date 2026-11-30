@@ -1,0 +1,66 @@
+"""Project 07 - CoP 계산 + 상태 머신 시뮬레이션 (가상 센서값)
+요구: numpy
+"""
+import numpy as np
+A, B = 0.10, 0.10   # 센서 좌표 ±a, ±b [m] (가정)
+POS = np.array([[-A, B], [A, B], [-A, -B], [A, -B]])  # F1 좌전, F2 우전, F3 좌후, F4 우후
+
+def cop(F, fmin=5.0):
+    F = np.asarray(F, float); s = F.sum()
+    return None if s < fmin else (F @ POS) / s
+
+class Cushion:
+    NOT_SEATED, CALIB, NORMAL, WARNING, FEEDBACK, COOLDOWN = "NOT_SEATED CALIBRATING NORMAL WARNING FEEDBACK COOLDOWN".split()
+    def __init__(self, dt=0.1, d_enter=0.02, d_exit=0.01, v_th=0.01, t_limit=15, t_calib=5, t_cool=30, alpha=0.3):
+        self.dt, self.d_enter, self.d_exit, self.v_th = dt, d_enter, d_exit, v_th
+        self.t_limit, self.t_calib, self.t_cool, self.alpha = t_limit, t_calib, t_cool, alpha
+        self.state, self.timer, self.base, self.buf = self.NOT_SEATED, 0.0, None, []
+        self.prev, self.pwm = None, 0
+        self.t_normal = self.t_seated = 0.0
+    def step(self, F):
+        p = cop(F)
+        if p is None:
+            self.state, self.timer, self.buf, self.prev, self.pwm = self.NOT_SEATED, 0, [], None, 0
+            return self.state
+        self.t_seated += self.dt
+        p = p if self.prev is None else self.alpha * p + (1 - self.alpha) * self.prev   # EMA
+        v = np.zeros(2) if self.prev is None else (p - self.prev) / self.dt
+        self.prev = p
+        if self.state == self.NOT_SEATED: self.state, self.timer, self.buf = self.CALIB, 0, []
+        if self.state == self.CALIB:
+            self.buf.append(p); self.timer += self.dt
+            if self.timer >= self.t_calib:
+                self.base = np.mean(self.buf, axis=0); self.state, self.timer = self.NORMAL, 0
+            return self.state
+        d = np.linalg.norm(p - self.base); still = np.linalg.norm(v) < self.v_th
+        if self.state in (self.NORMAL, self.WARNING):
+            if d > self.d_enter and still:           # 편차 크고 속도 낮음 = 지속 편향 후보
+                self.state = self.WARNING; self.timer += self.dt
+                if self.timer >= self.t_limit: self.state, self.timer = self.FEEDBACK, 0
+            elif d < self.d_exit or not still and d <= self.d_enter:
+                self.state, self.timer = self.NORMAL, 0
+        elif self.state == self.FEEDBACK:
+            self.timer += self.dt
+            self.pwm = min(255, 80 + int(self.timer / self.dt) * 2)       # 점진적 강도
+            if d < self.d_exit:                      # 히스테리시스: 복귀 임계값이 더 작음
+                self.state, self.timer, self.pwm = self.COOLDOWN, 0, 0
+        elif self.state == self.COOLDOWN:
+            self.timer += self.dt
+            if self.timer >= self.t_cool: self.state, self.timer = self.NORMAL, 0
+        if self.state == self.NORMAL: self.t_normal += self.dt
+        return self.state
+
+def scenario(rng, t):
+    base = np.array([20.0, 20.0, 20.0, 20.0])                      # 균형 하중(가상 단위)
+    if 10 <= t < 40: base += np.array([-6, 6, -6, 6])               # 우측 편향 지속
+    if 40 <= t < 45: base = np.array([0.0, 0, 0, 0])                # 일어남
+    return base + rng.normal(0, 0.2, 4)
+
+if __name__ == "__main__":
+    rng = np.random.default_rng(0); c = Cushion(); log = []
+    for k in range(int(70 / c.dt)):
+        t = k * c.dt; st = c.step(scenario(rng, t))
+        if not log or log[-1][1] != st: log.append((round(t, 1), st))
+    print("상태 전이 (시각[s], 상태):"); [print(f"  {t:5.1f}  {s}") for t, s in log]
+    print(f"기준 범위 내 유지 비율 S = {100 * c.t_normal / c.t_seated:.1f} % (가상 시나리오)")
+    print("CoP 검증: 균등 하중 →", cop([20, 20, 20, 20]), "| 우측 편향 →", cop([14, 26, 14, 26]))
